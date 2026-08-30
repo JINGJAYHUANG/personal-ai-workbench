@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: personal-ai-workbench-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: ""
+
+      - name: Install package
+        run: python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+
+      - name: Compile source
+        run: python -m compileall -q src scripts tests
+
+      - name: Verify schema surface
+        run: python scripts/verify_schemas.py .
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify Markdown links
+        run: python scripts/check_markdown_links.py .
+
+      - name: Audit public tree
+        run: python scripts/public_audit.py .
+
+      - name: Run deterministic demonstration twice
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/paw-demo-a /tmp/paw-demo-b
+          paw demo --output-dir /tmp/paw-demo-a --generated-at 2026-01-15T09:00:00Z
+          paw demo --output-dir /tmp/paw-demo-b --generated-at 2026-01-15T09:00:00Z
+          diff -ru /tmp/paw-demo-a /tmp/paw-demo-b
+          paw verify --run-dir /tmp/paw-demo-a/run
+          paw verify --run-dir /tmp/paw-demo-b/run
+
+      - name: Verify committed expected demonstration
+        run: python scripts/verify_expected_demo.py .
+
+      - name: Run approval-gate example
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/paw-approval
+          paw plan \
+            --task examples/approval_gate/task.json \
+            --adapters examples/approval_gate/adapters.json \
+            --workspace-root examples/approval_gate \
+            --run-dir /tmp/paw-approval \
+            --generated-at 2026-01-15T09:00:00Z
+          paw approve \
+            --run-dir /tmp/paw-approval \
+            --step analyze-message \
+            --actor local-reviewer \
+            --reason "Approve synthetic public packet" \
+            --approved-at 2026-01-15T09:00:30Z \
+            --ttl-seconds 3600
+          paw run --run-dir /tmp/paw-approval --started-at 2026-01-15T09:01:00Z
+          paw verify --run-dir /tmp/paw-approval
+
+  reproducible-wheel:
+    name: Reproducible wheel and fresh install
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out full source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+          cache: ""
+
+      - name: Build twice from clean trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          epoch="$(git show -s --format=%ct HEAD)"
+          mkdir -p /tmp/paw-src-a /tmp/paw-src-b /tmp/paw-wheel-a /tmp/paw-wheel-b
+          git archive HEAD | tar -x -C /tmp/paw-src-a
+          git archive HEAD | tar -x -C /tmp/paw-src-b
+          SOURCE_DATE_EPOCH="$epoch" python -m pip wheel \
+            --disable-pip-version-check --no-deps --no-build-isolation \
+            --wheel-dir /tmp/paw-wheel-a /tmp/paw-src-a
+          SOURCE_DATE_EPOCH="$epoch" python -m pip wheel \
+            --disable-pip-version-check --no-deps --no-build-isolation \
+            --wheel-dir /tmp/paw-wheel-b /tmp/paw-src-b
+          cmp /tmp/paw-wheel-a/*.whl /tmp/paw-wheel-b/*.whl
+          sha256sum /tmp/paw-wheel-a/*.whl /tmp/paw-wheel-b/*.whl
+
+      - name: Install wheel into a fresh virtual environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/paw-venv
+          /tmp/paw-venv/bin/python -m pip install \
+            --disable-pip-version-check --no-deps /tmp/paw-wheel-a/*.whl
+          /tmp/paw-venv/bin/paw --version
+          rm -rf /tmp/paw-wheel-demo
+          /tmp/paw-venv/bin/paw demo \
+            --output-dir /tmp/paw-wheel-demo \
+            --generated-at 2026-01-15T09:00:00Z
+          /tmp/paw-venv/bin/paw verify --run-dir /tmp/paw-wheel-demo/run
